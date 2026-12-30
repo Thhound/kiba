@@ -1,0 +1,12 @@
+[package]
+name = "kiba-system"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kiba-core.workspace = true
+kiba-theme.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

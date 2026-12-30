@@ -1,0 +1,12 @@
+[package]
+name = "kiba-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+regex.workspace = true
+jiff.workspace = true
+ahash.workspace = true
+serde.workspace = true

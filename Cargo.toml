@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kiba-theme",
+    "crates/kiba-core",
+    "crates/kiba-system",
+    "crates/kiba-ui",
+    "crates/kiba-app",
+]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+kiba-theme = { path = "crates/kiba-theme" }
+kiba-core = { path = "crates/kiba-core" }
+kiba-system = { path = "crates/kiba-system" }
+kiba-ui = { path = "crates/kiba-ui" }
+
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+jiff = "0.2"
+crossbeam-channel = "0.5"
+ahash = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

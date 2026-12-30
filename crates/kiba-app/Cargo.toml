@@ -1,0 +1,20 @@
+[package]
+name = "kiba"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kiba"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+ahash.workspace = true
+crossbeam-channel.workspace = true
+kiba-theme.workspace = true
+kiba-core.workspace = true
+kiba-system.workspace = true
+kiba-ui.workspace = true
+image = { version = "0.25", default-features = false, features = ["jpeg","png","gif","webp","bmp"] }
