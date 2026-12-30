@@ -74,6 +74,10 @@ fn desktop_helpers() {
             .find(|d| d.device_path == "/dev/system-test")
             .unwrap();
         assert!(!system.can_detach);
+        assert_eq!(
+            system.mount_point.as_deref(),
+            Some(std::path::Path::new("/"))
+        );
         assert!(kiba_system::unmount_block_device("/dev/system-test").is_err());
         assert!(kiba_system::eject_block_device("/dev/system-test").is_err());
         assert!(kiba_system::unmount_block_device("/dev/unknown-test").is_err());
@@ -121,7 +125,7 @@ fn desktop_helpers() {
         "lsblk",
         r#"
 if test -f fail; then echo '{"blockdevices":[]}'; exit 0; fi
-echo '{"blockdevices":[{"path":"/dev/nvme-test","children":[{"path":"/dev/system-test","fstype":"ext4","mountpoint":"/","mountpoints":["/"]}]},{"path":"/dev/loop999999","fstype":"iso9660","mountpoint":"/run/media/user/disc","mountpoints":["/run/media/user/disc"]}]}'
+echo '{"blockdevices":[{"path":"/dev/nvme-test","children":[{"path":"/dev/system-test","fstype":"btrfs","mountpoint":"/var/log","mountpoints":["/var/log","/home","/"]}]},{"path":"/dev/loop999999","fstype":"iso9660","mountpoint":"/run/media/user/disc","mountpoints":["/run/media/user/disc"]}]}'
 "#,
     );
     executable(
