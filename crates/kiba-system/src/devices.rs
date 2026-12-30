@@ -176,10 +176,17 @@ pub fn scan_storage() -> StorageSnapshot {
                         {
                             continue;
                         }
-                        let mount_point = part
-                            .mountpoint
-                            .filter(|m| !m.is_empty() && m != "[SWAP]")
-                            .map(PathBuf::from);
+                        // lsblk can report a subvolume such as /var/log first.
+                        // Keep the hardware metadata on the system volume.
+                        let mount_point = if fs_type == "btrfs"
+                            && part.mountpoints.iter().flatten().any(|mp| mp == "/")
+                        {
+                            Some("/".to_owned())
+                        } else {
+                            part.mountpoint
+                        }
+                        .filter(|m| !m.is_empty() && m != "[SWAP]")
+                        .map(PathBuf::from);
                         if let Some(ref mp) = mount_point {
                             if mp.starts_with("/boot") || mp.starts_with("/efi") {
                                 continue;
@@ -275,7 +282,50 @@ pub fn scan_storage() -> StorageSnapshot {
         }
     }
 
+    collapse_btrfs_mounts(&mut devices);
     StorageSnapshot { devices }
+}
+
+// /proc/mounts lists each subvolume separately, including when lsblk is unavailable.
+fn collapse_btrfs_mounts(devices: &mut Vec<MountDevice>) {
+    let mut seen = HashSet::new();
+    for device in devices.iter() {
+        if device.fs_type == "btrfs" && device.mount_point.as_deref() == Some(Path::new("/")) {
+            seen.insert(device.device_path.clone());
+        }
+    }
+    devices.retain(|device| {
+        device.fs_type != "btrfs"
+            || device.mount_point.as_deref() == Some(Path::new("/"))
+            || seen.insert(device.device_path.clone())
+    });
+}
+
+#[test]
+fn btrfs_subvolumes_share_one_device() {
+    let volume = |dev: &str, mp: &str| MountDevice {
+        name: mp.into(),
+        device_path: dev.into(),
+        mount_point: Some(mp.into()),
+        fs_type: "btrfs".into(),
+        model: String::new(),
+        removable: false,
+        total_bytes: 0,
+        avail_bytes: 0,
+        is_network: false,
+        can_detach: false,
+    };
+    let mut devices = vec![
+        volume("/dev/nvme0n1p2", "/var/log"),
+        volume("/dev/nvme0n1p2", "/"),
+        volume("/dev/nvme0n1p2", "/home"),
+        volume("/dev/nvme0n1p3", "/data"),
+        volume("/dev/nvme0n1p3", "/data/photos"),
+    ];
+    collapse_btrfs_mounts(&mut devices);
+    assert_eq!(devices.len(), 2);
+    assert_eq!(devices[0].name, "/");
+    assert_eq!(devices[1].name, "/data");
 }
 
 pub fn mount_block_device(dev_path: &str) -> Result<PathBuf, String> {
