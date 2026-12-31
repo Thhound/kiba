@@ -66,6 +66,7 @@ pub fn trash_count() -> usize {
 
 pub fn move_to_trash_tracked(paths: &[PathBuf]) -> Result<Vec<String>, PartialError<String>> {
     let (files_dir, info_dir) = ensure_trash_dirs().map_err(|m| PartialError {
+        pending: vec![],
         completed: vec![],
         message: m,
     })?;
@@ -84,22 +85,32 @@ pub fn move_to_trash_tracked(paths: &[PathBuf]) -> Result<Vec<String>, PartialEr
             .to_string_lossy()
             .into_owned();
         let info_path = info_dir.join(format!("{trash_name}.trashinfo"));
-        let canonical = fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+        let parent = src
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let canonical = fs::canonicalize(parent)
+            .map(|p| p.join(src.file_name().unwrap_or_default()))
+            .unwrap_or_else(|_| src.clone());
         let info_body = format!(
             "[Trash Info]\nPath={}\nDeletionDate={now_iso}\n",
             url_encode_path(&canonical)
         );
         if let Err(e) = fs::write(&info_path, info_body) {
             return Err(PartialError {
+                pending: vec![],
                 completed: trashed,
                 message: format!("Erro gravando .trashinfo: {e}"),
             });
         }
         if let Err(e) = move_new(src, &dst, &progress) {
-            let _ = fs::remove_file(&info_path);
+            if matches!(e, crate::ops::MoveError::BeforePublish(_)) {
+                let _ = fs::remove_file(&info_path);
+            }
             return Err(PartialError {
+                pending: vec![],
                 completed: trashed,
-                message: e,
+                message: e.to_string(),
             });
         }
         trashed.push(trash_name);
@@ -155,41 +166,68 @@ pub fn list_trash_entries() -> Vec<TrashEntry> {
     out
 }
 
-pub fn restore_from_trash(trash_names: &[String]) -> Result<usize, String> {
+pub fn restore_from_trash(trash_names: &[String]) -> Result<usize, PartialError<String>> {
     let root = trash_root();
     let files_dir = root.join("files");
     let info_dir = root.join("info");
     let progress = TransferProgress::new("Restaurando");
-    let mut restored = 0usize;
+    let mut completed = vec![];
+    let mut pending = vec![];
+    let mut first = None;
 
     for name in trash_names {
-        let src = files_dir.join(name);
-        let info_path = info_dir.join(format!("{name}.trashinfo"));
-        let content = fs::read_to_string(&info_path)
-            .map_err(|e| format!("Sem .trashinfo para {name}: {e}"))?;
-        let orig = content
-            .lines()
-            .find_map(|l| l.strip_prefix("Path="))
-            .map(|v| PathBuf::from(url_decode_string(v.trim())))
-            .ok_or_else(|| format!("Caminho ausente em {name}.trashinfo"))?;
-        if let Some(parent) = orig.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Criar pasta destino falhou: {e}"))?;
+        let result = (|| -> Result<(), String> {
+            if name.is_empty() || name.contains('/') || name == "." || name == ".." {
+                return Err("Nome inválido".into());
+            }
+            let src = files_dir.join(name);
+            let info_path = info_dir.join(format!("{name}.trashinfo"));
+            let content = fs::read_to_string(&info_path)
+                .map_err(|e| format!("Sem .trashinfo para {name}: {e}"))?;
+            let orig = content
+                .lines()
+                .find_map(|l| l.strip_prefix("Path="))
+                .map(|v| PathBuf::from(url_decode_string(v.trim())))
+                .ok_or_else(|| format!("Caminho ausente em {name}.trashinfo"))?;
+            if let Some(parent) = orig.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Criar pasta destino falhou: {e}"))?;
+            }
+            let dst = if fs::symlink_metadata(&orig).is_ok() {
+                let parent = orig.parent().unwrap_or_else(|| Path::new("/"));
+                let fname = orig
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| name.clone());
+                unique_dest_path(parent, &fname)
+            } else {
+                orig
+            };
+            move_new(&src, &dst, &progress).map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(&info_path);
+            Ok(())
+        })();
+        match result {
+            Ok(()) => completed.push(name.clone()),
+            Err(e) => {
+                pending.push(name.clone());
+                first.get_or_insert(e);
+            }
         }
-        let dst = if orig.exists() {
-            let parent = orig.parent().unwrap_or_else(|| Path::new("/"));
-            let fname = orig
-                .file_name()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| name.clone());
-            unique_dest_path(parent, &fname)
-        } else {
-            orig
-        };
-        move_new(&src, &dst, &progress)?;
-        let _ = fs::remove_file(&info_path);
-        restored += 1;
     }
-    Ok(restored)
+    if let Some(reason) = first {
+        Err(PartialError {
+            message: format!(
+                "{} restaurados, {} falharam: {reason}",
+                completed.len(),
+                pending.len()
+            ),
+            pending,
+            completed,
+        })
+    } else {
+        Ok(completed.len())
+    }
 }
 
 pub fn delete_from_trash(trash_names: &[String]) -> Result<usize, String> {
@@ -215,10 +253,8 @@ pub fn delete_from_trash(trash_names: &[String]) -> Result<usize, String> {
             }
         }
     }
-    if removed == 0
-        && let Some(err) = first_err
-    {
-        return Err(err);
+    if let Some(err) = first_err {
+        return Err(format!("{removed} removidos: {err}"));
     }
     Ok(removed)
 }

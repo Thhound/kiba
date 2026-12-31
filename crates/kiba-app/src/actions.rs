@@ -453,6 +453,9 @@ impl KibaApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.trash_count = trash_count();
+                if let Some(rem) = out.remaining {
+                    app.undo_stack.push(rem);
+                }
                 app.set_toast(out.message, !out.ok, cx);
                 app.refresh_pane(0, cx);
                 if app.config.split_view {
@@ -484,6 +487,7 @@ impl KibaApp {
             value: name,
             error: None,
         }));
+        self.edit_cursor = usize::MAX;
         self.input_focus = InputFocus::Prompt;
         cx.notify();
     }
@@ -500,6 +504,7 @@ impl KibaApp {
             error: None,
             scroll: gpui::ScrollHandle::new(),
         }));
+        self.edit_cursor = usize::MAX;
         self.input_focus = InputFocus::BatchField(BatchField::Find);
         cx.notify();
     }
@@ -558,6 +563,7 @@ impl KibaApp {
             value: String::new(),
             error: None,
         }));
+        self.edit_cursor = usize::MAX;
         self.input_focus = InputFocus::Prompt;
         cx.notify();
     }
@@ -573,6 +579,7 @@ impl KibaApp {
             value: String::new(),
             error: None,
         }));
+        self.edit_cursor = usize::MAX;
         self.input_focus = InputFocus::Prompt;
         cx.notify();
     }
@@ -593,6 +600,7 @@ impl KibaApp {
                 .unwrap_or_default(),
             error: None,
         }));
+        self.edit_cursor = usize::MAX;
         self.input_focus = InputFocus::Prompt;
         cx.notify();
     }
@@ -848,7 +856,7 @@ impl KibaApp {
             let _ = this.update(cx, |app, cx| {
                 match res {
                     Ok(n) => app.set_toast(format!("{n} item(ns) restaurado(s)"), false, cx),
-                    Err(e) => app.set_toast(e, true, cx),
+                    Err(e) => app.set_toast(e.message, true, cx),
                 }
                 app.trash_count = trash_count();
                 app.refresh_pane(app.active_pane, cx);
@@ -1086,6 +1094,7 @@ impl KibaApp {
                     if let Some(dir) = self.active().current_dir() {
                         self.address_input = dir.to_string_lossy().into_owned();
                     }
+                    self.edit_cursor = usize::MAX;
                     self.input_focus = InputFocus::AddressBar;
                     cx.notify();
                 }
@@ -1094,6 +1103,7 @@ impl KibaApp {
                     let pane = self.pane_mut(p);
                     pane.filter_visible = true;
                     pane.filter_recursive = true;
+                    self.edit_cursor = usize::MAX;
                     self.input_focus = InputFocus::FilterBar(p);
                     cx.notify();
                 }
@@ -1102,6 +1112,7 @@ impl KibaApp {
                     let pane = self.pane_mut(p);
                     pane.filter_visible = true;
                     pane.filter_recursive = false;
+                    self.edit_cursor = usize::MAX;
                     self.input_focus = InputFocus::FilterBar(p);
                     cx.notify();
                 }
@@ -1253,6 +1264,7 @@ impl KibaApp {
                 let pane = self.pane_mut(p);
                 pane.filter_visible = true;
                 pane.filter_recursive = false;
+                self.edit_cursor = usize::MAX;
                 self.input_focus = InputFocus::FilterBar(p);
                 cx.notify();
             }
@@ -1316,7 +1328,13 @@ impl KibaApp {
                     }
                     return;
                 }
-                apply_edit_key(&mut self.address_input, key, ctrl, chars);
+                edit(
+                    &mut self.address_input,
+                    &mut self.edit_cursor,
+                    key,
+                    ctrl,
+                    chars,
+                );
                 cx.notify();
             }
             InputFocus::FilterBar(p) => {
@@ -1325,7 +1343,13 @@ impl KibaApp {
                     cx.notify();
                     return;
                 }
-                if apply_edit_key(&mut self.pane_mut(p).filter, key, ctrl, chars) {
+                if {
+                    let mut cursor = self.edit_cursor;
+                    let changed = edit(&mut self.pane_mut(p).filter, &mut cursor, key, ctrl, chars);
+                    self.edit_cursor = cursor;
+                    cx.notify();
+                    changed
+                } {
                     self.refresh_pane(p, cx);
                 }
             }
@@ -1335,7 +1359,8 @@ impl KibaApp {
                     return;
                 }
                 if let Some(ModalState::Prompt(ref mut pm)) = self.modal {
-                    if apply_edit_key(&mut pm.value, key, ctrl, chars) {
+                    cx.notify();
+                    if edit(&mut pm.value, &mut self.edit_cursor, key, ctrl, chars) {
                         pm.error = None;
                         cx.notify();
                     }
@@ -1353,10 +1378,12 @@ impl KibaApp {
                         BatchField::Prefix => BatchField::Suffix,
                         BatchField::Suffix => BatchField::Prefix,
                     };
+                    self.edit_cursor = usize::MAX;
                     self.input_focus = InputFocus::BatchField(next);
                     cx.notify();
                     return;
                 }
+                cx.notify();
                 let mut changed = false;
                 if let Some(ModalState::BatchRename(ref mut br)) = self.modal {
                     let buf = match field {
@@ -1365,7 +1392,7 @@ impl KibaApp {
                         BatchField::Prefix => &mut br.form.prefix,
                         BatchField::Suffix => &mut br.form.suffix,
                     };
-                    changed = apply_edit_key(buf, key, ctrl, chars);
+                    changed = edit(buf, &mut self.edit_cursor, key, ctrl, chars);
                 }
                 if changed {
                     self.recompute_bulk_preview();
@@ -1377,42 +1404,51 @@ impl KibaApp {
     }
 }
 
-fn apply_edit_key(buf: &mut String, key: &str, ctrl: bool, key_char: Option<&str>) -> bool {
-    if ctrl && key == "u" {
-        if !buf.is_empty() {
-            buf.clear();
-            return true;
-        }
-        return false;
+impl KibaApp {
+    pub fn with_cursor(&self, s: &str) -> String {
+        let mut text = s.to_owned();
+        let pos = self.edit_cursor.min(s.len());
+        text.insert(
+            if s.is_char_boundary(pos) {
+                pos
+            } else {
+                s.len()
+            },
+            '▏',
+        );
+        text
     }
-    if ctrl && key == "backspace" {
-        if !buf.is_empty() {
-            while buf.ends_with(' ') {
-                buf.pop();
+}
+fn edit(text: &mut String, cursor: &mut usize, key: &str, ctrl: bool, chars: Option<&str>) -> bool {
+    let mut b = kiba_core::text_input::TextBuffer::new(std::mem::take(text), *cursor);
+    let mut changed = true;
+    match (ctrl, key) {
+        (true, "u") => b.clear(),
+        (true, "backspace") => b.backspace_word(),
+        (false, "backspace") => b.backspace(),
+        (_, "delete") => b.delete(),
+        (_, "left" | "right" | "home" | "end") => {
+            changed = false;
+            match key {
+                "home" => b.move_home(),
+                "end" => b.move_end(),
+                "left" if ctrl => b.move_word_left(),
+                "right" if ctrl => b.move_word_right(),
+                "left" => b.move_left(),
+                _ => b.move_right(),
             }
-            while let Some(c) = buf.chars().last() {
-                if c == ' ' || c == '/' {
-                    break;
-                }
-                buf.pop();
-            }
-            return true;
         }
-        return false;
-    }
-    if key == "backspace" {
-        return buf.pop().is_some();
-    }
-    if !ctrl {
-        if let Some(ch) = key_char {
-            if !ch.is_empty() && !ch.chars().all(|c| c.is_control()) {
-                buf.push_str(ch);
-                return true;
+        (false, _) => {
+            let s = chars.unwrap_or(if key == "space" { " " } else { "" });
+            if !s.is_empty() && !s.chars().any(char::is_control) {
+                b.insert_str(s)
+            } else {
+                changed = false
             }
-        } else if key == "space" {
-            buf.push(' ');
-            return true;
         }
+        _ => changed = false,
     }
-    false
+    *cursor = b.cursor();
+    *text = b.into_string();
+    changed
 }

@@ -16,6 +16,7 @@ const FNV_PRIME: u64 = 0x00000100000001B3;
 #[derive(Debug)]
 pub struct PartialError<T> {
     pub completed: Vec<T>,
+    pub pending: Vec<T>,
     pub message: String,
 }
 
@@ -193,11 +194,20 @@ fn copy_file_streaming(
     src: &Path,
     dst: &Path,
     progress: &TransferProgress,
+    durable: bool,
 ) -> Result<(u64, u64), String> {
     let meta =
         fs::symlink_metadata(src).map_err(|e| format!("Stat falhou em {}: {e}", src.display()))?;
-    let mut reader = File::open(src).map_err(|e| format!("Abrir origem falhou: {e}"))?;
-    let mut writer = File::create(dst).map_err(|e| format!("Criar destino falhou: {e}"))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut reader = File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(src)
+        .map_err(|e| format!("Abrir origem falhou: {e}"))?;
+    if !reader.metadata().is_ok_and(|m| m.is_file()) {
+        return Err("Arquivo especial não suportado".into());
+    }
+    let mut writer = File::create_new(dst).map_err(|e| format!("Criar destino falhou: {e}"))?;
     let mut buf = vec![0u8; COPY_BUF_SIZE];
     let mut hash = FNV_OFFSET;
     let mut written = 0u64;
@@ -229,66 +239,98 @@ fn copy_file_streaming(
     writer.flush().map_err(|e| format!("Flush falhou: {e}"))?;
     let _ = fs::set_permissions(dst, meta.permissions());
     preserve_timestamps(&meta, dst);
+    if durable {
+        writer.sync_all().map_err(|e| e.to_string())?;
+    }
     Ok((written, hash))
 }
 
+#[derive(PartialEq)]
+struct SourceStamp {
+    dev: u64,
+    ino: u64,
+    is_dir: bool,
+    len: u64,
+    mtime: (i64, i64),
+}
+impl SourceStamp {
+    fn new(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            is_dir: m.is_dir(),
+            len: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+        }
+    }
+    fn matches(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|m| Self::new(&m) == *self)
+    }
+}
+struct CopiedRecord {
+    src: PathBuf,
+    dst: PathBuf,
+    stamp: SourceStamp,
+    content_hash: Option<u64>,
+    symlink_target: Option<PathBuf>,
+}
 fn copy_entry_recursive(
     src: &Path,
     dst: &Path,
     progress: &TransferProgress,
-    verify_hashes: &mut Option<Vec<(PathBuf, u64, u64)>>,
-    verify_symlinks: &mut Option<Vec<(PathBuf, PathBuf)>>,
+    records: &mut Option<Vec<CopiedRecord>>,
 ) -> Result<(), String> {
     if progress.is_cancelled() {
         return Err("Transferência cancelada".into());
     }
-    let meta = fs::symlink_metadata(src).map_err(|e| format!("Stat falhou: {e}"))?;
-    if let Some(name) = src.file_name() {
-        progress.set_current(name.to_string_lossy().into_owned());
-    }
-
-    if meta.file_type().is_symlink() {
-        let target = fs::read_link(src).map_err(|e| format!("read_link falhou: {e}"))?;
-        symlink(&target, dst).map_err(|e| format!("Criar symlink falhou: {e}"))?;
+    let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+    let mut rec = CopiedRecord {
+        src: src.into(),
+        dst: dst.into(),
+        stamp: SourceStamp::new(&meta),
+        content_hash: None,
+        symlink_target: None,
+    };
+    progress.set_current(
+        src.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    );
+    if meta.is_symlink() {
+        let target = fs::read_link(src).map_err(|e| e.to_string())?;
+        symlink(&target, dst).map_err(|e| e.to_string())?;
         preserve_timestamps(&meta, dst);
-        if let Some(v) = verify_symlinks.as_mut() {
-            v.push((dst.to_path_buf(), target));
-        }
-        progress.done_items.fetch_add(1, Ordering::Relaxed);
-        return Ok(());
-    }
-
-    if meta.is_dir() {
-        fs::create_dir_all(dst)
-            .map_err(|e| format!("Criar pasta {} falhou: {e}", dst.display()))?;
-        let entries =
-            fs::read_dir(src).map_err(|e| format!("Ler pasta {} falhou: {e}", src.display()))?;
-        for item in entries {
-            let item = item.map_err(|e| format!("Erro iterando pasta: {e}"))?;
-            let child_src = item.path();
-            let child_dst = dst.join(item.file_name());
+        rec.symlink_target = Some(target);
+    } else if meta.is_dir() {
+        fs::create_dir(dst).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
             copy_entry_recursive(
-                &child_src,
-                &child_dst,
+                &entry.path(),
+                &dst.join(entry.file_name()),
                 progress,
-                verify_hashes,
-                verify_symlinks,
+                records,
             )?;
         }
-        let _ = fs::set_permissions(dst, meta.permissions());
+        let dir = File::open(dst).map_err(|e| e.to_string())?;
+        fs::set_permissions(dst, meta.permissions()).map_err(|e| e.to_string())?;
         preserve_timestamps(&meta, dst);
-        progress.done_items.fetch_add(1, Ordering::Relaxed);
-        return Ok(());
+        if records.is_some() {
+            dir.sync_all().map_err(|e| e.to_string())?;
+        }
+    } else {
+        if !meta.is_file() {
+            return Err(format!("Arquivo especial não suportado: {}", src.display()));
+        }
+        rec.content_hash = Some(copy_file_streaming(src, dst, progress, records.is_some())?.1);
     }
-
-    let (bytes, src_hash) = copy_file_streaming(src, dst, progress)?;
-    if let Some(v) = verify_hashes.as_mut() {
-        v.push((dst.to_path_buf(), bytes, src_hash));
+    if let Some(v) = records {
+        v.push(rec)
     }
     progress.done_items.fetch_add(1, Ordering::Relaxed);
     Ok(())
 }
-
 pub fn measure_tree(paths: &[PathBuf], progress: &TransferProgress) -> Option<(u64, u64)> {
     let mut bytes = 0u64;
     let mut items = 0u64;
@@ -318,95 +360,201 @@ pub fn measure_tree(paths: &[PathBuf], progress: &TransferProgress) -> Option<(u
     Some((bytes, items))
 }
 
-/// Safe cross-device move:
-/// - On same filesystem: atomic `fs::rename`.
-/// - Across filesystems (`EXDEV`): copies to hidden staging path, verifies FNV-1a
-///   hash & byte size of every copied file + symlink targets, atomically renames
-///   staging into place, and ONLY then removes source!
-pub fn move_new(src: &Path, dst: &Path, progress: &TransferProgress) -> Result<(), String> {
-    if progress.is_cancelled() {
-        return Err("Operação cancelada".into());
+pub fn rename_new(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let from = CString::new(src.as_os_str().as_bytes())?;
+    let to = CString::new(dst.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated strings live for this syscall.
+    if unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    } == 0
+    {
+        return Ok(());
     }
-    match fs::rename(src, dst) {
+    let err = Error::last_os_error();
+    if !matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+    ) {
+        return Err(err);
+    }
+    // Best effort on filesystems without atomic no-replace.
+    match fs::symlink_metadata(dst) {
+        Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => fs::rename(src, dst),
+        Err(e) => Err(e),
+    }
+}
+#[derive(Debug)]
+pub enum MoveError {
+    BeforePublish(String),
+    PublishedSourceCleanupFailed {
+        dst: PathBuf,
+        failed_src: PathBuf,
+        reason: String,
+    },
+}
+impl std::fmt::Display for MoveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BeforePublish(e) => f.write_str(e),
+            Self::PublishedSourceCleanupFailed {
+                dst,
+                failed_src,
+                reason,
+            } => write!(
+                f,
+                "Destino verificado e publicado em {}. Limpeza interrompida em {}: {reason}",
+                dst.display(),
+                failed_src.display()
+            ),
+        }
+    }
+}
+impl std::error::Error for MoveError {}
+pub fn move_new(src: &Path, dst: &Path, p: &TransferProgress) -> Result<(), MoveError> {
+    if p.is_cancelled() {
+        return Err(MoveError::BeforePublish("Cancelada".into()));
+    }
+    match rename_new(src, dst) {
         Ok(()) => {
-            progress.done_items.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
+            p.done_items.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
-        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {}
-        Err(err) => return Err(format!("Falha ao mover {}: {err}", src.display())),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => move_staged(src, dst, p, |_| {}),
+        Err(e) => Err(MoveError::BeforePublish(format!(
+            "Falha ao mover {}: {e}",
+            src.display()
+        ))),
     }
-
-    // Cross-device verified staging copy -> verify -> commit -> remove source
-    let parent = dst.parent().ok_or("Destino sem pasta pai")?;
-    let staging_name = format!(
-        ".kiba-stage-{}-{}",
-        std::process::id(),
-        crate::model::now_unix_secs()
-    );
-    let staging = unique_dest_path(parent, &staging_name);
-
-    let mut verify_files = Some(Vec::new());
-    let mut verify_links = Some(Vec::new());
-    let copy_res = copy_entry_recursive(
-        src,
-        &staging,
-        progress,
-        &mut verify_files,
-        &mut verify_links,
-    );
-    if let Err(e) = copy_res {
-        let _ = remove_path_any(&staging);
-        return Err(e);
-    }
-
-    // Verify FNV-1a hashes and sizes bit-for-bit on destination before touching source!
-    if let Some(files) = verify_files {
-        for (dst_file, expected_len, expected_hash) in files {
-            let meta = fs::symlink_metadata(&dst_file).map_err(|e| {
-                let _ = remove_path_any(&staging);
-                format!("Verificação falhou (stat): {e}")
-            })?;
-            if meta.len() != expected_len {
-                let _ = remove_path_any(&staging);
-                return Err(format!(
-                    "Corrupção detectada (tamanho divergente em {}); origem preservada",
-                    dst_file.display()
-                ));
-            }
-            let actual_hash = hash_file_fnv1a(&dst_file, Some(progress)).map_err(|e| {
-                let _ = remove_path_any(&staging);
-                e
-            })?;
-            if actual_hash != expected_hash {
-                let _ = remove_path_any(&staging);
-                return Err(format!(
-                    "Corrupção detectada (hash FNV-1a divergente em {}); origem preservada",
-                    dst_file.display()
-                ));
+}
+fn cleanup_stage(stage: &Path) -> std::io::Result<()> {
+    fn unlock(p: &Path) {
+        if !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+            return;
+        }
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+        if let Ok(rd) = fs::read_dir(p) {
+            for e in rd.flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    unlock(&e.path())
+                }
             }
         }
     }
-    if let Some(links) = verify_links {
-        for (dst_link, expected_target) in links {
-            let actual = fs::read_link(&dst_link).map_err(|e| {
-                let _ = remove_path_any(&staging);
-                format!("Verificação symlink falhou: {e}")
-            })?;
-            if actual != expected_target {
-                let _ = remove_path_any(&staging);
-                return Err("Symlink divergente no destino; origem preservada".into());
-            }
-        }
+    if fs::remove_dir_all(stage).is_err() {
+        unlock(stage);
+        fs::remove_dir_all(stage)?;
     }
-
-    fs::rename(&staging, dst).map_err(|e| {
-        let _ = remove_path_any(&staging);
-        format!("Commit do move falhou: {e}")
-    })?;
-    remove_path_any(src)?;
     Ok(())
 }
-
+#[derive(PartialEq, Clone, Copy)]
+pub enum MovePhase {
+    Copied,
+    Published,
+}
+/// Verified transfer used on EXDEV. Observers can cancel before publication.
+pub fn move_staged(
+    src: &Path,
+    dst: &Path,
+    p: &TransferProgress,
+    mut observe: impl FnMut(MovePhase),
+) -> Result<(), MoveError> {
+    use MoveError::BeforePublish;
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = dst
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let stage = parent.join(format!(
+        ".kiba-stage-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage)
+        .map_err(|e| BeforePublish(e.to_string()))?;
+    let staging = stage.join("item");
+    let result = (|| -> Result<Vec<CopiedRecord>, String> {
+        let mut records = Some(Vec::new());
+        copy_entry_recursive(src, &staging, p, &mut records)?;
+        let records = records.unwrap_or_default();
+        observe(MovePhase::Copied);
+        for r in &records {
+            if let Some(hash) = r.content_hash {
+                if fs::symlink_metadata(&r.dst)
+                    .map_err(|e| e.to_string())?
+                    .len()
+                    != r.stamp.len
+                    || hash_file_fnv1a(&r.dst, Some(p))? != hash
+                {
+                    return Err("Verificação de conteúdo falhou".into());
+                }
+            }
+            if let Some(target) = &r.symlink_target
+                && fs::read_link(&r.dst).as_ref().ok() != Some(target)
+            {
+                return Err("Symlink divergente".into());
+            }
+        }
+        for r in &records {
+            if !r.stamp.matches(&r.src) {
+                return Err(format!("Origem alterada: {}", r.src.display()));
+            }
+        }
+        if p.is_cancelled() {
+            return Err("Cancelada".into());
+        }
+        rename_new(&staging, dst).map_err(|e| e.to_string())?;
+        Ok(records)
+    })();
+    let cleanup = cleanup_stage(&stage);
+    let records = result.map_err(|e| {
+        BeforePublish(match &cleanup {
+            Ok(()) => e,
+            Err(c) => format!("{e}; limpeza: {c}"),
+        })
+    })?;
+    let failure = |path: &Path, reason: String| MoveError::PublishedSourceCleanupFailed {
+        dst: dst.into(),
+        failed_src: path.into(),
+        reason,
+    };
+    cleanup
+        .and_then(|_| File::open(parent)?.sync_all())
+        .map_err(|e| failure(src, e.to_string()))?;
+    observe(MovePhase::Published);
+    for r in records {
+        // Removing children changes the directory length and mtime. Check identity, then rmdir only.
+        let valid = if r.stamp.is_dir {
+            fs::symlink_metadata(&r.src)
+                .is_ok_and(|m| m.is_dir() && m.dev() == r.stamp.dev && m.ino() == r.stamp.ino)
+        } else {
+            r.stamp.matches(&r.src)
+        };
+        if !valid || p.is_cancelled() {
+            return Err(failure(
+                &r.src,
+                "Origem alterada ou operação cancelada".into(),
+            ));
+        }
+        if r.stamp.is_dir {
+            fs::remove_dir(&r.src)
+        } else {
+            fs::remove_file(&r.src)
+        }
+        .map_err(|e| failure(&r.src, e.to_string()))?;
+    }
+    Ok(())
+}
 pub fn remove_path_any(path: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("Stat falhou: {e}"))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -430,6 +578,7 @@ pub fn copy_paths_tracked(
     for src in sources {
         if progress.is_cancelled() {
             return Err(PartialError {
+                pending: vec![],
                 completed: created,
                 message: "Cópia cancelada".into(),
             });
@@ -439,17 +588,18 @@ pub fn copy_paths_tracked(
         };
         if dest_dir.starts_with(src) && src.is_dir() {
             return Err(PartialError {
+                pending: vec![],
                 completed: created,
                 message: format!("Não é possível copiar {} dentro de si mesma", src.display()),
             });
         }
         let dst = unique_dest_path(dest_dir, &name);
         let mut none_f = None;
-        let mut none_l = None;
-        if let Err(e) = copy_entry_recursive(src, &dst, progress, &mut none_f, &mut none_l) {
+        if let Err(e) = copy_entry_recursive(src, &dst, progress, &mut none_f) {
             return Err(PartialError {
+                pending: vec![],
                 completed: created,
-                message: e,
+                message: e.to_string(),
             });
         }
         created.push(dst);
@@ -482,6 +632,7 @@ pub fn move_paths_tracked(
     for src in sources {
         if progress.is_cancelled() {
             return Err(PartialError {
+                pending: vec![],
                 completed: moved,
                 message: "Movimentação cancelada".into(),
             });
@@ -491,6 +642,7 @@ pub fn move_paths_tracked(
         }
         if dest_dir.starts_with(src) && src.is_dir() {
             return Err(PartialError {
+                pending: vec![],
                 completed: moved,
                 message: format!("Não é possível mover {} dentro de si mesma", src.display()),
             });
@@ -501,8 +653,9 @@ pub fn move_paths_tracked(
         let dst = unique_dest_path(dest_dir, &name);
         if let Err(e) = move_new(src, &dst, progress) {
             return Err(PartialError {
+                pending: vec![],
                 completed: moved,
-                message: e,
+                message: e.to_string(),
             });
         }
         moved.push((src.clone(), dst));
@@ -542,7 +695,7 @@ pub fn rename_item(src: &Path, new_name: &str) -> Result<PathBuf, String> {
     if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
         return Err(format!("Já existe '{clean}' nesta pasta"));
     }
-    fs::rename(src, &dst).map_err(|e| format!("Falha ao renomear: {e}"))?;
+    rename_new(src, &dst).map_err(|e| format!("Falha ao renomear: {e}"))?;
     Ok(dst)
 }
 
@@ -558,8 +711,7 @@ pub fn duplicate_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
             .into_owned();
         let dst = unique_dest_path(parent, &name);
         let mut nf = None;
-        let mut nl = None;
-        copy_entry_recursive(src, &dst, &progress, &mut nf, &mut nl)?;
+        copy_entry_recursive(src, &dst, &progress, &mut nf)?;
         created.push(dst);
     }
     Ok(created)

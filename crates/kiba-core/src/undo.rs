@@ -17,104 +17,91 @@ pub enum UndoOp {
 #[derive(Clone, Debug)]
 pub struct UndoOutcome {
     pub ok: bool,
+    pub remaining: Option<UndoOp>,
     pub message: String,
     pub focus_path: Option<PathBuf>,
 }
 
-pub fn execute_undo_op(op: UndoOp) -> UndoOutcome {
-    match op {
-        UndoOp::Rename { from, to } => match fs::rename(&to, &from) {
-            Ok(()) => UndoOutcome {
-                ok: true,
-                message: format!(
-                    "Desfeito: renomeado de volta para {}",
-                    from.file_name().unwrap_or_default().to_string_lossy()
-                ),
-                focus_path: Some(from),
-            },
-            Err(e) => UndoOutcome {
-                ok: false,
-                message: format!("Não foi possível desfazer renomeação: {e}"),
-                focus_path: None,
-            },
+fn outcome(result: Result<usize, String>, op: UndoOp, focus_path: Option<PathBuf>) -> UndoOutcome {
+    match result {
+        Ok(n) => UndoOutcome {
+            ok: true,
+            message: format!("Desfeito: {n} item(ns)"),
+            remaining: None,
+            focus_path,
         },
-        UndoOp::BatchRename(pairs) => match crate::batch_rename::undo_batch_rename(&pairs) {
-            Ok(n) => UndoOutcome {
-                ok: true,
-                message: format!("Desfeito: {n} itens restaurados ao nome original"),
-                focus_path: pairs.first().map(|(orig, _)| orig.clone()),
-            },
-            Err(e) => UndoOutcome {
-                ok: false,
-                message: format!("Erro ao desfazer renomeação em lote: {e}"),
-                focus_path: None,
-            },
-        },
-        UndoOp::Move(pairs) => {
-            let prog = TransferProgress::new("Desfazendo");
-            let mut restored = 0usize;
-            for (orig, dst) in pairs.iter().rev() {
-                if let Some(parent) = orig.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if move_new(dst, orig, &prog).is_ok() {
-                    restored += 1;
-                }
-            }
-            UndoOutcome {
-                ok: restored > 0,
-                message: format!("Desfeito: {restored} item(ns) movido(s) de volta"),
-                focus_path: pairs.first().map(|(o, _)| o.clone()),
-            }
-        }
-        UndoOp::Copy(created) => {
-            let mut removed = 0usize;
-            for p in created.iter().rev() {
-                if remove_path_any(p).is_ok() {
-                    removed += 1;
-                }
-            }
-            UndoOutcome {
-                ok: removed > 0,
-                message: format!("Desfeito: {removed} cópia(s) removida(s)"),
-                focus_path: None,
-            }
-        }
-        UndoOp::Mkdir(p) => match fs::remove_dir(&p) {
-            Ok(()) => UndoOutcome {
-                ok: true,
-                message: "Desfeito: pasta removida".into(),
-                focus_path: p.parent().map(|d| d.to_path_buf()),
-            },
-            Err(e) => UndoOutcome {
-                ok: false,
-                message: format!("Não foi possível remover pasta criada: {e}"),
-                focus_path: None,
-            },
-        },
-        UndoOp::CreateFile(p) => match fs::remove_file(&p) {
-            Ok(()) => UndoOutcome {
-                ok: true,
-                message: "Desfeito: arquivo removido".into(),
-                focus_path: p.parent().map(|d| d.to_path_buf()),
-            },
-            Err(e) => UndoOutcome {
-                ok: false,
-                message: format!("Não foi possível remover arquivo criado: {e}"),
-                focus_path: None,
-            },
-        },
-        UndoOp::Trash(names) => match restore_from_trash(&names) {
-            Ok(n) => UndoOutcome {
-                ok: true,
-                message: format!("Desfeito: {n} item(ns) restaurado(s) da Lixeira"),
-                focus_path: None,
-            },
-            Err(e) => UndoOutcome {
-                ok: false,
-                message: format!("Erro restaurando da Lixeira: {e}"),
-                focus_path: None,
-            },
+        Err(message) => UndoOutcome {
+            ok: false,
+            message,
+            remaining: Some(op),
+            focus_path: None,
         },
     }
+}
+fn undo_many<T>(
+    items: Vec<T>,
+    wrap: fn(Vec<T>) -> UndoOp,
+    mut undo: impl FnMut(&T) -> Result<(), String>,
+) -> UndoOutcome {
+    let total = items.len();
+    let mut pending = vec![];
+    let mut first = None;
+    for item in items.into_iter().rev() {
+        if let Err(e) = undo(&item) {
+            pending.push(item);
+            first.get_or_insert(e);
+        }
+    }
+    pending.reverse();
+    let result = match first {
+        Some(e) => Err(format!(
+            "{} desfeitos, {} falharam: {e}",
+            total - pending.len(),
+            pending.len()
+        )),
+        None => Ok(total),
+    };
+    outcome(result, wrap(pending), None)
+}
+pub fn execute_undo_op(op: UndoOp) -> UndoOutcome {
+    let (result, focus) = match &op {
+        UndoOp::Rename { from, to } => (
+            crate::ops::rename_new(to, from)
+                .map(|_| 1)
+                .map_err(|e| e.to_string()),
+            Some(from.clone()),
+        ),
+        UndoOp::BatchRename(pairs) => (
+            crate::batch_rename::undo_batch_rename(pairs),
+            pairs.first().map(|p| p.0.clone()),
+        ),
+        UndoOp::Mkdir(path) => (
+            fs::remove_dir(path).map(|_| 1).map_err(|e| e.to_string()),
+            path.parent().map(PathBuf::from),
+        ),
+        UndoOp::CreateFile(path) => (
+            fs::remove_file(path).map(|_| 1).map_err(|e| e.to_string()),
+            path.parent().map(PathBuf::from),
+        ),
+        UndoOp::Trash(names) => match restore_from_trash(names) {
+            Ok(n) => (Ok(n), None),
+            Err(e) => return outcome(Err(e.message), UndoOp::Trash(e.pending), None),
+        },
+        _ => {
+            return match op {
+                UndoOp::Copy(paths) => undo_many(paths, UndoOp::Copy, |p| remove_path_any(p)),
+                UndoOp::Move(pairs) => {
+                    let prog = TransferProgress::new("Desfazendo");
+                    undo_many(pairs, UndoOp::Move, |(orig, dst)| {
+                        if let Some(parent) = orig.parent() {
+                            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                        }
+                        move_new(dst, orig, &prog).map_err(|e| e.to_string())
+                    })
+                }
+                _ => unreachable!(),
+            };
+        }
+    };
+    outcome(result, op, focus)
 }

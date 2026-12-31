@@ -10,3 +10,5 @@ kiba-theme.workspace = true
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+zbus = "5"
+url = "2"

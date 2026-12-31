@@ -2,6 +2,15 @@
 
 Todas as mudanças notáveis do **Kiba** são documentadas neste arquivo.
 
+## [0.4.1] — Harmonia (2026-12-31)
+
+- Movimentações entre dispositivos verificam conteúdo e metadados, sincronizam o destino e removem a origem item a item. O Kiba avisa quando publicou o destino, mas não conseguiu terminar a limpeza.
+- Renomeações e movimentações usam `RENAME_NOREPLACE` quando disponível. Em sistemas de arquivos sem esse recurso, a verificação prévia ainda permite uma corrida com outras gravações.
+- O Ctrl+Z mantém os itens pendentes em caso de erro. A Lixeira preserva o caminho dos links simbólicos. A renomeação em lote valida conflitos e tenta reverter operações interrompidas.
+- O F2 permite navegar e editar nomes com acentos combinados e emojis. O Kiba registra falhas em um log rotativo e atualiza pastas remotas ao recuperar o foco.
+- A opção `--select` agrupa itens por pasta. O atalho aceita várias URIs locais e o instalador oferece integração opcional com FileManager1.
+- Volumes Btrfs aparecem uma vez por dispositivo, com prioridade para a raiz. Contribuição de @levigarciia no PR #1.
+
 ## [0.4.0] — Harmonia (2026-12-30)
 
 ### Identidade Visual e Temas

@@ -1125,7 +1125,7 @@ impl KibaApp {
                     .items_center()
                     .text_size(px(12.0))
                     .text_color(p.text)
-                    .child(format!("{}▏", pm.value)),
+                    .child(self.with_cursor(&pm.value)),
             );
 
         if let Some(err) = pm.error {
@@ -1578,10 +1578,15 @@ impl KibaApp {
                     .text_color(p.text)
                     .cursor_text()
                     .on_click(cx.listener(move |this, _, _w, cx| {
+                        this.edit_cursor = usize::MAX;
                         this.input_focus = InputFocus::BatchField(field);
                         cx.notify();
                     }))
-                    .child(format!("{value}{}", if focused { "▏" } else { "" })),
+                    .child(if focused {
+                        self.with_cursor(&value)
+                    } else {
+                        value.to_string()
+                    }),
             )
     }
 

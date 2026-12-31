@@ -7,7 +7,7 @@
 **Gerenciador de arquivos nativo para Linux construído em Rust + GPUI.**  
 Rápido como um utilitário de terminal, aconchegante para usar por horas, com **0,0% de CPU em repouso**.
 
-[![Versão](https://img.shields.io/badge/vers%C3%A3o-0.4.0--Harmonia-99ce83?style=flat-square)](CHANGELOG.md)
+[![Versão](https://img.shields.io/badge/vers%C3%A3o-0.4.1--Harmonia-99ce83?style=flat-square)](CHANGELOG.md)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-e5af51?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
 [![GPUI](https://img.shields.io/badge/UI-GPUI%200.3-629fe4?style=flat-square)](crates/kiba-app)
 [![Linux](https://img.shields.io/badge/Linux-Wayland%20%26%20X11-b08bec?style=flat-square&logo=linux&logoColor=white)](packaging/install.sh)
@@ -31,7 +31,7 @@ Em vez de clonar um ambiente específico, o Kiba reúne o que funciona de verdad
 | --- | --- |
 | **Yazi** | Navegação fluida pelo teclado (`j/k/h/l`, `gg/G`, `Espaço` para Quick Look, `/` para filtro) e painel de prévia assíncrono |
 | **Dolphin** | Painel duplo (`F3`) com divisória redimensionável, abas por painel, ordenação natural (`nota-2` antes de `nota-10`) e filtro instantâneo |
-| **Thunar** | Renomeação em lote poderosa (Regex, prefixo/sufixo, numeração, conversão de caixa) com prévia ao vivo e execução atômica em duas fases |
+| **Thunar** | Renomeação em lote poderosa (Regex, prefixo/sufixo, numeração, conversão de caixa) com prévia ao vivo e execução em duas fases |
 | **Tana** | Arquitetura multi-crate orientada a desempenho, GPU acelerada em GPUI e monitoramento por `inotify` sem polling |
 | **GNOME · Luciole · Ardia** | Espaçamento respirável, hierarquia tonal suave e zero poluição visual — evoluídos com **transições contínuas em degradê** nas quatro bordas do painel |
 
@@ -68,7 +68,7 @@ Troque a paleta de cores e o desenho dos ícones separadamente. Os **4 temas de 
 
 - **Barra lateral sob medida** — alterne entre **Arquivos** (com subdivisões personalizáveis, arraste para favoritar, renomear e reordenar) e **Árvore** tradicional do Linux.
 - **Proteção contra acidentes no sistema** — diretórios sensíveis em `/` (`/boot`, `/etc`, `/usr`, `/bin`, `/sys`, `/proc`, `/dev`…) recebem destaque visual em vermelho; o Kiba bloqueia desmontagem/ejeção de discos de sistema em duas camadas (UI + revalidação ao vivo no `lsblk`), permitindo desmontar apenas volumes externos ou ISOs sob `/run/media`, `/media` e `/mnt`.
-- **Operações seguras com Desfazer (`Ctrl+Z`)** — cópia e movimentação entre partições usam staging + verificação bit-a-bit (**FNV-1a 64-bit**) antes de remover a origem; renomeação em lote roda em duas fases atômicas com rollback automático.
+- **Operações seguras com Desfazer (`Ctrl+Z`)** — ao mover entre partições, o Kiba verifica o tamanho e o hash FNV-1a dos arquivos antes de remover a origem. A renomeação em lote usa duas fases e tenta reverter as mudanças em caso de falha.
 - **Integração Linux completa** — montagem somente leitura e extração de **ISO**, extração/compactação de `.zip`, `.tar.zst`, `.tar.gz`, `.gz`, `.7z` e `.rar`, conexões **SSH/SFTP** gerenciáveis (adicionar, editar, remover e abrir no terminal), menu **Abrir com Wine** (`.exe`, `.msi`, `.bat`), Lixeira freedesktop.org e Recentes (XBEL).
 - **Zero telemetria e zero dependência de perfil externo** — configuração própria em `~/.config/kiba/config.json` (`0600`) e binário de release com caminhos de compilação remapeados.
 
@@ -95,11 +95,11 @@ Medição ao vivo em pasta com **10.000 arquivos** (mediana de 3 rodadas em jane
 
 ### Opção 1 · Pacote binário pré-compilado (Linux x86-64)
 
-Baixe `kiba-0.4.0-linux-x86_64.tar.gz` na página de **Releases**, extraia e execute o instalador:
+Baixe `kiba-0.4.1-linux-x86_64.tar.gz` na página de [Releases](https://github.com/Thhound/kiba/releases/latest), extraia e execute o instalador:
 
 ```sh
-tar -xzf kiba-0.4.0-linux-x86_64.tar.gz
-cd kiba-0.4.0-linux-x86_64
+tar -xzf kiba-0.4.1-linux-x86_64.tar.gz
+cd kiba-0.4.1-linux-x86_64
 ./install.sh
 ```
 
@@ -191,11 +191,25 @@ kiba/
 └── docs/              # Apresentação de conceito (CONCEPT.md) e capturas de tela
 ```
 
+### Integração com o desktop a partir do código atual
+
+Use `kiba --select "/pasta/um arquivo" "/pasta/outro"` para selecionar itens na abertura. Caminhos e URIs locais `file://` são aceitos. Os itens da mesma pasta abrem juntos.
+
+Após compilar, `./packaging/install.sh --default` associa pastas ao Kiba e instala a ativação D-Bus de `org.freedesktop.FileManager1` para o usuário. O instalador avisa sobre serviços concorrentes e preserva um arquivo de serviço de outro aplicativo no destino. Um gerenciador que já controla o nome pode continuar atendendo até sair. Sem a opção, o instalador preserva o padrão.
+
+O serviço aceita `ShowFolders` e `ShowItems`. A chamada `ShowItemProperties` retorna `NotSupported`. Após 30 segundos sem chamadas, o serviço encerra. As janelas continuam abertas.
+
 ### Desenvolvimento, Testes e Empacotamento
+
+Os testes de integração usam `dbus-run-session` e `gdbus`. Para isolar os dados temporários e os diretórios XDG, execute
 
 ```sh
 cargo fmt --all --check
-cargo test --workspace --locked
+(
+  export TMPDIR="$(mktemp -d /tmp/kiba-test-XXXXXXXX)"
+  export XDG_CONFIG_HOME="$TMPDIR/config" XDG_STATE_HOME="$TMPDIR/state" XDG_DATA_HOME="$TMPDIR/data"
+  cargo test --workspace --locked
+)
 cargo run -p kiba-core --release --example bench
 
 # Build de release reproduzível e geração dos tarballs + SHA256SUMS em dist/

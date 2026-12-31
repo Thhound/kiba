@@ -50,3 +50,4 @@ pub use trash::{
 };
 pub use undo::{UndoOp, UndoOutcome, execute_undo_op};
 pub use watch::{DirWatcher, WatchHandle};
+pub mod text_input;

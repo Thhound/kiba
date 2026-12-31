@@ -16,3 +16,5 @@ pub use devices::{
     MountDevice, StorageSnapshot, eject_block_device, is_gvfs_path, mount_block_device,
     mount_ssh_bookmark, parse_gvfs_sftp_path, scan_storage, unmount_block_device,
 };
+pub mod file_manager;
+pub mod logging;

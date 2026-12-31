@@ -199,7 +199,7 @@ pub fn preview_batch_rename(form: &BatchRenameForm) -> Result<Vec<BatchPreviewRo
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let is_dir = src.is_dir();
+        let is_dir = fs::symlink_metadata(src).is_ok_and(|m| m.is_dir());
         let (stem, ext) = if form.stem_only {
             split_stem_ext(&old_name, is_dir)
         } else {
@@ -239,7 +239,8 @@ pub fn preview_batch_rename(form: &BatchRenameForm) -> Result<Vec<BatchPreviewRo
         let dst = parent.join(&new_name);
 
         let conflict = if new_name.trim().is_empty()
-            || new_name.contains('/')
+            || new_name.contains(['/', '\0'])
+            || src.ancestors().skip(1).any(|a| source_set.contains(a))
             || new_name == "."
             || new_name == ".."
         {
@@ -294,6 +295,16 @@ pub fn execute_batch_rename(rows: &[BatchPreviewRow]) -> Result<Vec<(PathBuf, Pa
         ));
     }
 
+    let sources: AHashSet<_> = rows.iter().map(|r| r.src.as_path()).collect();
+    for r in rows {
+        if r.new_name.trim().is_empty()
+            || r.new_name.contains(['/', '\0'])
+            || matches!(r.new_name.as_str(), "." | "..")
+            || r.src.ancestors().skip(1).any(|a| sources.contains(a))
+        {
+            return Err("Nome inválido ou caminhos aninhados".into());
+        }
+    }
     let ops: Vec<(PathBuf, PathBuf)> = rows
         .iter()
         .filter(|r| r.changed)
@@ -315,11 +326,18 @@ pub fn execute_batch_rename(rows: &[BatchPreviewRow]) -> Result<Vec<(PathBuf, Pa
     for (i, (src, dst)) in ops.into_iter().enumerate() {
         let parent = src.parent().unwrap_or_else(|| Path::new("/"));
         let tmp = parent.join(format!(".kiba-br-{pid}-{stamp}-{i}"));
-        if let Err(e) = fs::rename(&src, &tmp) {
+        if let Err(e) = crate::ops::rename_new(&src, &tmp) {
+            let mut errors = vec![];
             for (orig, t, _) in staged.into_iter().rev() {
-                let _ = fs::rename(t, orig);
+                if let Err(err) = crate::ops::rename_new(&t, &orig) {
+                    errors.push(format!("{}: {err}", t.display()));
+                }
             }
-            return Err(format!("Falha na fase 1 ({}): {e}", src.display()));
+            return Err(format!(
+                "Falha na fase 1 ({}): {e} {}",
+                src.display(),
+                errors.join(", ")
+            ));
         }
         staged.push((src, tmp, dst));
     }
@@ -328,15 +346,24 @@ pub fn execute_batch_rename(rows: &[BatchPreviewRow]) -> Result<Vec<(PathBuf, Pa
     let mut completed: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
     for i in 0..staged.len() {
         let (ref orig, ref tmp, ref dst) = staged[i];
-        if let Err(e) = fs::rename(tmp, dst) {
-            // Rollback phase 2 completed + remaining temps
-            for (o, d) in completed.into_iter().rev() {
-                let _ = fs::rename(d, o);
+        if let Err(e) = crate::ops::rename_new(tmp, dst) {
+            // Unwind the second phase into temporary slots first, including cycles.
+            let mut errors = vec![];
+            for (_, t, d) in staged[..i].iter().rev() {
+                if let Err(err) = crate::ops::rename_new(d, t) {
+                    errors.push(format!("{}: {err}", d.display()))
+                }
             }
-            for (o, t, _) in staged[i..].iter().rev() {
-                let _ = fs::rename(t, o);
+            for (o, t, _) in staged.iter().rev() {
+                if let Err(err) = crate::ops::rename_new(t, o) {
+                    errors.push(format!("{}: {err}", t.display()))
+                }
             }
-            return Err(format!("Falha na fase 2 ({}): {e}", orig.display()));
+            return Err(format!(
+                "Falha na fase 2 ({}): {e} {}",
+                orig.display(),
+                errors.join(", ")
+            ));
         }
         completed.push((orig.clone(), dst.clone()));
     }
@@ -345,6 +372,12 @@ pub fn execute_batch_rename(rows: &[BatchPreviewRow]) -> Result<Vec<(PathBuf, Pa
 }
 
 pub fn undo_batch_rename(pairs: &[(PathBuf, PathBuf)]) -> Result<usize, String> {
+    let own: AHashSet<_> = pairs.iter().map(|(_, d)| d).collect();
+    for (orig, _) in pairs {
+        if !own.contains(orig) && fs::symlink_metadata(orig).is_ok() {
+            return Err(format!("Destino ocupado: {}", orig.display()));
+        }
+    }
     let rows: Vec<BatchPreviewRow> = pairs
         .iter()
         .map(|(orig, dst)| BatchPreviewRow {

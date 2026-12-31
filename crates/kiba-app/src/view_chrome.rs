@@ -316,6 +316,7 @@ impl KibaApp {
                         let pane = this.pane_mut(ap);
                         pane.filter_visible = !pane.filter_visible;
                         if pane.filter_visible {
+                            this.edit_cursor = usize::MAX;
                             this.input_focus = InputFocus::FilterBar(ap);
                         } else {
                             pane.filter.clear();
@@ -390,7 +391,7 @@ impl KibaApp {
                     .flex_1()
                     .text_size(px(12.5))
                     .text_color(p.text)
-                    .child(format!("{}▏", self.address_input)),
+                    .child(self.with_cursor(&self.address_input)),
             );
         }
 
@@ -444,6 +445,7 @@ impl KibaApp {
                             if let Some(d) = this.pane(pane_idx).current_dir() {
                                 this.address_input = d.to_string_lossy().into_owned();
                             }
+                            this.edit_cursor = usize::MAX;
                             this.input_focus = InputFocus::AddressBar;
                             cx.notify();
                         })),

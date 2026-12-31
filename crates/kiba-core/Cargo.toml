@@ -10,3 +10,4 @@ regex.workspace = true
 jiff.workspace = true
 ahash.workspace = true
 serde.workspace = true
+unicode-segmentation = "1"

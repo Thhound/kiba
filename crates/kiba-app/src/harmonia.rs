@@ -193,6 +193,7 @@ impl KibaApp {
             value,
             error: None,
         }));
+        self.edit_cursor = usize::MAX;
         self.input_focus = InputFocus::Prompt;
         cx.notify();
     }

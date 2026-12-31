@@ -31,7 +31,12 @@ impl KibaApp {
         // Stop old watcher cleanly before spawning a new one
         self.watches[pane_idx] = None;
 
-        let show_hidden = self.config.show_hidden;
+        let show_hidden = self.config.show_hidden
+            || (pane_idx == 0
+                && self.startup_selection.iter().any(|p| {
+                    p.file_name()
+                        .is_some_and(|s| s.as_encoded_bytes().starts_with(b"."))
+                }));
         let folders_first = self.config.folders_first;
         let home_dir = self.home_dir.clone();
         let extra_recent = self.extra_recent.clone();
@@ -57,33 +62,41 @@ impl KibaApp {
                 let sort_desc = self.pane(pane_idx).sort_desc;
                 let filter = self.pane(pane_idx).filter.clone();
                 let use_regex = self.pane(pane_idx).filter_regex;
-                let local = !is_gvfs_path(&dir);
+                let local = !kiba_core::watch::is_remote(&dir);
                 let recursive =
                     self.pane(pane_idx).filter_recursive && !filter.trim().is_empty() && local;
 
                 // Spawn true 0.0% idle CPU kernel-blocking inotify watcher for local directories
-                if local && !recursive {
+                if !recursive {
                     let (tx, rx) = crossbeam_channel::bounded::<()>(2);
                     let exp_vec: Vec<PathBuf> = expanded.iter().cloned().collect();
-                    if let Some(handle) = DirWatcher::spawn(dir.clone(), exp_vec, move || {
+                    match DirWatcher::spawn(dir.clone(), exp_vec, move || {
                         let _ = tx.try_send(());
                     }) {
-                        self.watches[pane_idx] = Some(handle);
-                        cx.spawn(async move |this, cx| {
-                            // Blocks inside kernel/channel on background pool at 0.00% CPU until real FS change!
-                            let changed = cx
-                                .background_executor()
-                                .spawn(async move { rx.recv().is_ok() })
-                                .await;
-                            if changed {
-                                let _ = this.update(cx, |app, cx| {
-                                    if app.pane_gen[pane_idx] == generation {
-                                        app.refresh_pane(pane_idx, cx);
-                                    }
-                                });
+                        Err(e) => {
+                            kiba_system::logging::watch_warning(&e);
+                            if matches!(e, kiba_core::watch::WatchError::LimitReached) {
+                                self.set_toast(e.message(), true, cx);
                             }
-                        })
-                        .detach();
+                        }
+                        Ok(handle) => {
+                            self.watches[pane_idx] = Some(handle);
+                            cx.spawn(async move |this, cx| {
+                                // Blocks inside kernel/channel on background pool at 0.00% CPU until real FS change!
+                                let changed = cx
+                                    .background_executor()
+                                    .spawn(async move { rx.recv().is_ok() })
+                                    .await;
+                                if changed {
+                                    let _ = this.update(cx, |app, cx| {
+                                        if app.pane_gen[pane_idx] == generation {
+                                            app.refresh_pane(pane_idx, cx);
+                                        }
+                                    });
+                                }
+                            })
+                            .detach();
+                        }
                     }
                 }
 
@@ -207,6 +220,21 @@ impl KibaApp {
                                 pane.error_msg = Some(err);
                                 pane.rows = Arc::new(Vec::new());
                                 pane.cursor_idx = 0;
+                            }
+                        }
+                        if pane_idx == 0 && !app.startup_selection.is_empty() {
+                            let mut wanted = std::mem::take(&mut app.startup_selection);
+                            let pane = app.pane_mut(pane_idx);
+                            wanted.retain(|path| pane.rows.iter().any(|r| r.entry.path == *path));
+                            if let Some(i) = pane
+                                .rows
+                                .iter()
+                                .position(|r| wanted.contains(&r.entry.path))
+                            {
+                                pane.cursor_idx = i;
+                                pane.anchor_idx = Some(i);
+                                pane.selected = wanted;
+                                app.scroll_cursor_into_view(0);
                             }
                         }
                         if pane_idx == app.active_pane {

@@ -259,17 +259,18 @@ impl KibaApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _w, cx| {
                         this.active_pane = pane_idx;
+                        this.edit_cursor = usize::MAX;
                         this.input_focus = InputFocus::FilterBar(pane_idx);
                         cx.notify();
                     }))
                     .child(if pane.filter.is_empty() && !focused {
                         div().text_color(p.text_dim).child("Digite para filtrar…")
                     } else {
-                        div().text_color(p.text).child(format!(
-                            "{}{}",
-                            pane.filter,
-                            if focused { "▏" } else { "" }
-                        ))
+                        div().text_color(p.text).child(if focused {
+                            self.with_cursor(&pane.filter)
+                        } else {
+                            pane.filter.clone()
+                        })
                     }),
             )
             .child(

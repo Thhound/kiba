@@ -205,3 +205,216 @@ fn preview_handles_text_binary_and_directory() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+use kiba_core::ops::{MoveError, MovePhase, move_new, move_staged};
+use std::os::unix::fs::{PermissionsExt, symlink};
+#[test]
+fn move_and_rename_refuse_overwrite_existing_dest() {
+    let d = fresh_dir("overwrite");
+    let a = d.join("a");
+    let b = d.join("b");
+    fs::write(&a, "a").unwrap();
+    fs::write(&b, "b").unwrap();
+    assert!(move_new(&a, &b, &TransferProgress::new("")).is_err());
+    assert!(rename_item(&a, "b").is_err());
+    assert_eq!(fs::read(&b).unwrap(), b"b");
+    assert_eq!(fs::read(&a).unwrap(), b"a");
+}
+#[test]
+fn create_empty_file_rejects_broken_symlink() {
+    let d = fresh_dir("broken");
+    symlink("missing", d.join("link")).unwrap();
+    assert!(create_empty_file(&d, "link").is_err());
+    assert!(!d.join("missing").exists());
+}
+#[test]
+fn copy_rejects_fifo_without_hanging() {
+    use std::os::unix::ffi::OsStrExt;
+    let d = fresh_dir("fifo");
+    let f = d.join("pipe");
+    let c = std::ffi::CString::new(f.as_os_str().as_bytes()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        tx.send(copy_paths_tracked(&[f], &d, &TransferProgress::new("")))
+            .unwrap()
+    });
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap()
+            .unwrap_err()
+            .message
+            .contains("especial")
+    );
+}
+#[test]
+fn cancelled_copy_cleans_staging_with_readonly_subdir_0555() {
+    let d = fresh_dir("cancel");
+    let src = d.join("src");
+    let ro = src.join("ro");
+    fs::create_dir_all(&ro).unwrap();
+    fs::write(ro.join("x"), "x").unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    let p = TransferProgress::new("");
+    assert!(matches!(
+        move_staged(&src, &d.join("dst"), &p, |_| p.cancel()),
+        Err(MoveError::BeforePublish(_))
+    ));
+    assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+    assert!(ro.join("x").exists());
+    fs::set_permissions(ro, fs::Permissions::from_mode(0o700)).unwrap();
+}
+#[test]
+fn cross_device_move_aborts_if_source_changes_and_reports_post_publish_cleanup_error() {
+    let d = fresh_dir("exdev");
+    let src = d.join("src");
+    let dst = d.join("dst");
+    fs::create_dir(&src).unwrap();
+    let f = src.join("x");
+    fs::write(&f, "old").unwrap();
+    let p = TransferProgress::new("");
+    assert!(matches!(
+        move_staged(&src, &dst, &p, |phase| if phase == MovePhase::Copied {
+            fs::write(&f, "edited").unwrap()
+        }),
+        Err(MoveError::BeforePublish(_))
+    ));
+    assert!(!dst.exists());
+    assert_eq!(fs::read_dir(&d).unwrap().count(), 1);
+    assert!(matches!(
+        move_staged(&src, &dst, &p, |phase| if phase == MovePhase::Published {
+            fs::write(src.join("new"), "new").unwrap()
+        }),
+        Err(MoveError::PublishedSourceCleanupFailed { .. })
+    ));
+    assert_eq!(fs::read(dst.join("x")).unwrap(), b"edited");
+    assert_eq!(fs::read(src.join("new")).unwrap(), b"new");
+}
+#[test]
+fn undo_rename_blocks_overwrite_and_returns_remaining() {
+    let d = fresh_dir("renameundo");
+    let from = d.join("a");
+    let to = d.join("b");
+    fs::write(&from, "new").unwrap();
+    fs::write(&to, "old").unwrap();
+    let out = execute_undo_op(UndoOp::Rename {
+        from: from.clone(),
+        to,
+    });
+    assert!(!out.ok);
+    assert_eq!(fs::read(&from).unwrap(), b"new");
+    fs::remove_file(from).unwrap();
+    assert!(execute_undo_op(out.remaining.unwrap()).ok);
+}
+// Never change process-global XDG variables while other tests run.
+fn trash_child(test: &str) -> bool {
+    if std::env::var("KIBA_TEST_TRASH").as_deref() == Ok(test) {
+        return true;
+    }
+    let dir = fresh_dir(test);
+    assert!(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test])
+            .env("KIBA_TEST_TRASH", test)
+            .env("XDG_DATA_HOME", dir)
+            .status()
+            .unwrap()
+            .success()
+    );
+    false
+}
+#[test]
+fn undo_move_and_trash_preserve_pending_items_on_failure() {
+    if !trash_child("undo_move_and_trash_preserve_pending_items_on_failure") {
+        return;
+    }
+    let d = fresh_dir("moveundo");
+    let a = d.join("a");
+    let b = d.join("b");
+    let c = d.join("c");
+    let e = d.join("e");
+    for x in [&a, &b, &e] {
+        fs::write(x, "test").unwrap()
+    }
+    let out = execute_undo_op(UndoOp::Move(vec![(a.clone(), b.clone()), (c.clone(), e)]));
+    assert!(!out.ok);
+    assert!(c.exists());
+    assert!(matches!(out.remaining,Some(UndoOp::Move(v)) if v==vec![(a.clone(),b)]));
+    let mut names = kiba_core::move_to_trash_tracked(&[a.clone()]).unwrap();
+    names.insert(0, "missing".into());
+    let out = execute_undo_op(UndoOp::Trash(names));
+    assert!(!out.ok);
+    assert!(matches!(out.remaining,Some(UndoOp::Trash(v)) if v==["missing"]));
+    assert!(a.exists());
+    let out = execute_undo_op(UndoOp::Copy(vec![a, d.join("absent")]));
+    assert!(matches!(out.remaining,Some(UndoOp::Copy(v)) if v.len()==1));
+}
+#[test]
+fn trash_preserves_symlink_original_path_without_resolving_target() {
+    if !trash_child("trash_preserves_symlink_original_path_without_resolving_target") {
+        return;
+    }
+    let d = fresh_dir("trashlink");
+    let link = d.join("link");
+    fs::write(d.join("file"), "data").unwrap();
+    symlink("file", &link).unwrap();
+    let names = kiba_core::move_to_trash_tracked(&[link.clone()]).unwrap();
+    kiba_core::restore_from_trash(&names).unwrap();
+    assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("file"));
+    let names = kiba_core::move_to_trash_tracked(&[link.clone()]).unwrap();
+    symlink("missing", &link).unwrap();
+    kiba_core::restore_from_trash(&names).unwrap();
+    assert_eq!(fs::read_link(link).unwrap(), PathBuf::from("missing"));
+}
+fn row(src: PathBuf, name: &str) -> kiba_core::BatchPreviewRow {
+    kiba_core::BatchPreviewRow {
+        old_name: src.file_name().unwrap().to_string_lossy().into_owned(),
+        src,
+        new_name: name.into(),
+        changed: true,
+        conflict: None,
+    }
+}
+#[test]
+fn batch_rename_swap_ab_chain_abc_and_undo_blocks_overwrite() {
+    let d = fresh_dir("chain");
+    let a = d.join("a");
+    let b = d.join("b");
+    fs::write(&a, "A").unwrap();
+    fs::write(&b, "B").unwrap();
+    let pairs = execute_batch_rename(&[row(a.clone(), "b"), row(b.clone(), "a")]).unwrap();
+    assert_eq!(fs::read(&a).unwrap(), b"B");
+    assert!(execute_undo_op(UndoOp::BatchRename(pairs)).ok);
+    let pairs = execute_batch_rename(&[row(a.clone(), "b"), row(b.clone(), "c")]).unwrap();
+    fs::write(&a, "occupied").unwrap();
+    let out = execute_undo_op(UndoOp::BatchRename(pairs));
+    assert!(!out.ok);
+    assert_eq!(fs::read(&a).unwrap(), b"occupied");
+    fs::remove_file(&a).unwrap();
+    assert!(execute_undo_op(out.remaining.unwrap()).ok);
+    assert_eq!(fs::read(&a).unwrap(), b"A");
+}
+#[test]
+fn batch_rename_rejects_nested_paths_and_phase2_rollback_restores_all() {
+    let d = fresh_dir("nested");
+    let a = d.join("a");
+    let b = d.join("b");
+    let c = d.join("c");
+    for p in [&a, &b, &c] {
+        fs::write(p, p.as_os_str().as_encoded_bytes()).unwrap()
+    }
+    assert!(execute_batch_rename(&[row(d.clone(), "other"), row(a.clone(), "b")]).is_err());
+    assert!(execute_batch_rename(&[row(a.clone(), "bad\0")]).is_err());
+    fs::write(d.join("occupied"), "x").unwrap();
+    let err = execute_batch_rename(&[
+        row(a.clone(), "b"),
+        row(b.clone(), "a"),
+        row(c.clone(), "occupied"),
+    ])
+    .unwrap_err();
+    assert!(err.contains("fase 2"));
+    for p in [&a, &b, &c] {
+        assert_eq!(fs::read(p).unwrap(), p.as_os_str().as_encoded_bytes())
+    }
+    assert_eq!(fs::read_dir(d).unwrap().count(), 4);
+}

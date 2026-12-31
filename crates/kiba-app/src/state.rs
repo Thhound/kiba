@@ -253,6 +253,7 @@ impl PaneGroup {
 }
 
 pub struct KibaApp {
+    pub startup_selection: ahash::AHashSet<PathBuf>,
     pub customs: Vec<kiba_system::config::CustomTheme>,
     pub draft: Option<kiba_system::config::CustomTheme>,
     pub branches: std::collections::BTreeMap<PathBuf, Vec<PathBuf>>,
@@ -266,6 +267,7 @@ pub struct KibaApp {
     pub groups: [PaneGroup; 2],
     pub active_pane: usize,
 
+    pub edit_cursor: usize,
     pub input_focus: InputFocus,
     pub address_input: String,
     pub pending_g: bool,
@@ -304,6 +306,7 @@ pub struct KibaApp {
 impl KibaApp {
     pub fn new(
         start_dir: PathBuf,
+        selection: Vec<PathBuf>,
         start_devices: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -319,6 +322,20 @@ impl KibaApp {
         palette.icon_style = config.icon_style;
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        cx.observe_window_activation(window, |app, w, cx| {
+            if w.is_window_active() {
+                for i in 0..if app.config.split_view { 2 } else { 1 } {
+                    if app
+                        .pane(i)
+                        .current_dir()
+                        .is_some_and(|d| kiba_core::watch::is_remote(d))
+                    {
+                        app.refresh_pane(i, cx);
+                    }
+                }
+            }
+        })
+        .detach();
 
         let second_start = start_dir.clone();
         let mut g0 = PaneGroup::new(start_dir.clone());
@@ -334,6 +351,7 @@ impl KibaApp {
         g1.current_mut().view = config.views[1];
 
         let mut app = Self {
+            startup_selection: selection.into_iter().collect(),
             customs,
             draft: None,
             branches: Default::default(),
@@ -344,6 +362,7 @@ impl KibaApp {
             home_dir,
             groups: [g0, g1],
             active_pane: 0,
+            edit_cursor: usize::MAX,
             input_focus: InputFocus::None,
             address_input: start_dir.to_string_lossy().into_owned(),
             pending_g: false,
